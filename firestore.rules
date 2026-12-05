@@ -1,0 +1,378 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidIsoDate(val) {
+      return val is string && val.size() >= 10 && val.size() <= 16 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 80));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // --- Pillar 2: Validation Blueprints ---
+    function isValidLearnerProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'displayName',
+        'email',
+        'preferredLanguage',
+        'streakDays',
+        'lastActiveDate',
+        'totalSessions',
+        'totalCodingAttempts',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid',
+        'displayName',
+        'email',
+        'preferredLanguage',
+        'streakDays',
+        'lastActiveDate',
+        'totalSessions',
+        'totalCodingAttempts',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == request.auth.uid &&
+      data.uid == userId &&
+      isBoundedString(data.displayName, 1, 120) &&
+      isBoundedString(data.email, 3, 254) &&
+      data.email == request.auth.token.email &&
+      data.preferredLanguage is string &&
+      data.preferredLanguage.size() <= 8 &&
+      data.preferredLanguage in ['en', 'hi'] &&
+      data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 10000 &&
+      isValidIsoDate(data.lastActiveDate) &&
+      data.totalSessions is int && data.totalSessions >= 0 && data.totalSessions <= 100000 &&
+      data.totalCodingAttempts is int && data.totalCodingAttempts >= 0 && data.totalCodingAttempts <= 100000 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPracticeSession(data, userId, sessionId) {
+      return data.keys().hasAll([
+        'sessionId',
+        'userId',
+        'subjectId',
+        'topicId',
+        'mode',
+        'language',
+        'runNumber',
+        'turnsUsed',
+        'hintsUsed',
+        'clarificationUsed',
+        'showSolutionUsed',
+        'assessmentLevel',
+        'checkpointsMet',
+        'checkpointsTotal',
+        'detectedMisconceptionIds',
+        'correctedMisconceptionIds',
+        'status',
+        'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'sessionId',
+        'userId',
+        'subjectId',
+        'topicId',
+        'mode',
+        'language',
+        'runNumber',
+        'turnsUsed',
+        'hintsUsed',
+        'clarificationUsed',
+        'showSolutionUsed',
+        'assessmentLevel',
+        'checkpointsMet',
+        'checkpointsTotal',
+        'detectedMisconceptionIds',
+        'correctedMisconceptionIds',
+        'status',
+        'createdAt'
+      ]) &&
+      isValidId(data.sessionId) &&
+      data.sessionId == sessionId &&
+      isValidId(data.userId) &&
+      data.userId == request.auth.uid &&
+      data.userId == userId &&
+      isValidSlug(data.subjectId) &&
+      isValidSlug(data.topicId) &&
+      data.mode is string &&
+      data.mode.size() <= 32 &&
+      data.mode in ['full_trace', 'predict_next', 'find_mistake', 'explain_reasoning', 'missing_target'] &&
+      data.language is string &&
+      data.language.size() <= 8 &&
+      data.language in ['en', 'hi'] &&
+      data.runNumber is int && data.runNumber >= 1 && data.runNumber <= 10000 &&
+      data.turnsUsed is int && data.turnsUsed >= 1 && data.turnsUsed <= 3 &&
+      data.hintsUsed is int && data.hintsUsed >= 0 && data.hintsUsed <= 2 &&
+      data.clarificationUsed is bool &&
+      data.showSolutionUsed is bool &&
+      data.assessmentLevel is string &&
+      data.assessmentLevel.size() <= 40 &&
+      data.assessmentLevel in ['Demonstrated Understanding', 'Developing', 'Getting Started'] &&
+      data.checkpointsMet is int && data.checkpointsMet >= 0 && data.checkpointsMet <= 10 &&
+      data.checkpointsTotal is int && data.checkpointsTotal >= 1 && data.checkpointsTotal <= 10 &&
+      data.checkpointsMet <= data.checkpointsTotal &&
+      isBoundedStringList(data.detectedMisconceptionIds, 10) &&
+      isBoundedStringList(data.correctedMisconceptionIds, 10) &&
+      data.status is string &&
+      data.status.size() <= 16 &&
+      data.status == 'completed' &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidCodingSubmission(data, userId, submissionId) {
+      return data.keys().hasAll([
+        'submissionId',
+        'userId',
+        'topicId',
+        'language',
+        'mode',
+        'code',
+        'passedCount',
+        'totalCount',
+        'allPassed',
+        'infiniteLoopDetected',
+        'hasAiReview',
+        'reviewSummary',
+        'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'submissionId',
+        'userId',
+        'topicId',
+        'language',
+        'mode',
+        'code',
+        'passedCount',
+        'totalCount',
+        'allPassed',
+        'infiniteLoopDetected',
+        'hasAiReview',
+        'reviewSummary',
+        'createdAt'
+      ]) &&
+      isValidId(data.submissionId) &&
+      data.submissionId == submissionId &&
+      isValidId(data.userId) &&
+      data.userId == request.auth.uid &&
+      data.userId == userId &&
+      isValidSlug(data.topicId) &&
+      data.language is string &&
+      data.language.size() <= 16 &&
+      data.language in ['java', 'python'] &&
+      data.mode is string &&
+      data.mode.size() <= 24 &&
+      data.mode in ['guided', 'independent', 'debug'] &&
+      isBoundedString(data.code, 1, 8000) &&
+      data.passedCount is int && data.passedCount >= 0 && data.passedCount <= 20 &&
+      data.totalCount is int && data.totalCount >= 1 && data.totalCount <= 20 &&
+      data.passedCount <= data.totalCount &&
+      data.allPassed is bool &&
+      data.allPassed == (data.passedCount == data.totalCount) &&
+      data.infiniteLoopDetected is bool &&
+      data.hasAiReview is bool &&
+      data.reviewSummary is string && data.reviewSummary.size() <= 500 &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidTopicMastery(data, userId, topicId) {
+      return data.keys().hasAll([
+        'topicId',
+        'subjectId',
+        'userId',
+        'masteryScore',
+        'masteryLevel',
+        'sessionsCompleted',
+        'codingPassed',
+        'activeMisconceptions',
+        'nextReviewAt',
+        'reviewIntervalDays',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'topicId',
+        'subjectId',
+        'userId',
+        'masteryScore',
+        'masteryLevel',
+        'sessionsCompleted',
+        'codingPassed',
+        'activeMisconceptions',
+        'nextReviewAt',
+        'reviewIntervalDays',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidSlug(data.topicId) &&
+      data.topicId == topicId &&
+      isValidSlug(data.subjectId) &&
+      isValidId(data.userId) &&
+      data.userId == request.auth.uid &&
+      data.userId == userId &&
+      data.masteryScore is int && data.masteryScore >= 0 && data.masteryScore <= 100 &&
+      data.masteryLevel is string &&
+      data.masteryLevel.size() <= 40 &&
+      data.masteryLevel in ['Not Started', 'Getting Started', 'Developing', 'Demonstrated Understanding'] &&
+      data.sessionsCompleted is int && data.sessionsCompleted >= 0 && data.sessionsCompleted <= 10000 &&
+      data.codingPassed is bool &&
+      isBoundedStringList(data.activeMisconceptions, 10) &&
+      isValidIsoDate(data.nextReviewAt) &&
+      data.reviewIntervalDays is int && data.reviewIntervalDays >= 1 && data.reviewIntervalDays <= 60 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Private Learner Profile (PII isolated strictly to verified owner)
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidLearnerProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidLearnerProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Update display preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLanguage', 'updatedAt']) ||
+          // Action 2: Record activity streak & session counters
+          incoming().diff(existing()).affectedKeys().hasOnly(['streakDays', 'lastActiveDate', 'totalSessions', 'totalCodingAttempts', 'updatedAt']) ||
+          // Action 3: Sync profile & counters on sign-in / completion
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLanguage', 'streakDays', 'lastActiveDate', 'totalSessions', 'totalCodingAttempts', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      // Subcollection 1: Completed Practice Sessions (Immutable evidence records)
+      match /practiceSessions/{sessionId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sessionId) && existing().userId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          isValidPracticeSession(incoming(), userId, sessionId) &&
+          incoming().createdAt == request.time &&
+          parentUserExists(userId);
+        // Terminal State Locking: completed assessments are immutable
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Subcollection 2: Coding Lab Submissions (Immutable evidence records)
+      match /codingSubmissions/{submissionId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(submissionId) && existing().userId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(submissionId) &&
+          isValidCodingSubmission(incoming(), userId, submissionId) &&
+          incoming().createdAt == request.time &&
+          parentUserExists(userId);
+        // Terminal State Locking: historical coding submissions are immutable
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Subcollection 3: Per-Topic Mastery & Spaced Repetition Schedule
+      match /topicMastery/{topicId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidSlug(topicId) && existing().userId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidSlug(topicId) &&
+          isValidTopicMastery(incoming(), userId, topicId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidSlug(topicId) &&
+          isValidTopicMastery(incoming(), userId, topicId) &&
+          incoming().userId == existing().userId &&
+          incoming().topicId == existing().topicId &&
+          incoming().subjectId == existing().subjectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId) && (
+            // Action 1: Update mastery & spaced repetition after practice
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'masteryScore',
+              'masteryLevel',
+              'sessionsCompleted',
+              'activeMisconceptions',
+              'nextReviewAt',
+              'reviewIntervalDays',
+              'updatedAt'
+            ]) ||
+            // Action 2: Update mastery & coding completion status
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'masteryScore',
+              'masteryLevel',
+              'codingPassed',
+              'nextReviewAt',
+              'reviewIntervalDays',
+              'updatedAt'
+            ])
+          );
+        allow delete: if false;
+      }
+    }
+  }
+}

@@ -3,9 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { LEARNING_MODULES } from './data/learningContent';
+import type { CurriculumTopic } from './data/curriculumCatalog';
 import {
   AssessmentLevel,
   PracticeModeId,
@@ -31,15 +40,38 @@ import type {
   CodingLanguage,
 } from './types/codingLab';
 import { getStarterCode } from './data/codingLabContent';
+import { useAuth } from './contexts/AuthContext';
+import {
+  computeMasteryScore,
+  computeNextSpacedRepetition,
+  formatIsoDate,
+  type PersistedCodingSubmission,
+  type PersistedPracticeSession,
+  type PersistedTopicMastery,
+} from './services/learnerPersistence';
+import { buildLearnerAnalyticsSummary } from './services/learningAnalytics';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
 import { LearningSpace } from './components/LearningSpace';
 import { HowItWorks } from './components/HowItWorks';
 import { LearningDashboard } from './components/LearningDashboard';
-import { BinarySearchVisualizer } from './components/BinarySearchVisualizer';
-import { PracticeWorkspace } from './components/PracticeWorkspace';
-import { CodingLab } from './components/CodingLab';
 import { Footer } from './components/Footer';
+
+const BinarySearchVisualizer = lazy(() =>
+  import('./components/BinarySearchVisualizer').then((mod) => ({
+    default: mod.BinarySearchVisualizer,
+  })),
+);
+const PracticeWorkspace = lazy(() =>
+  import('./components/PracticeWorkspace').then((mod) => ({
+    default: mod.PracticeWorkspace,
+  })),
+);
+const CodingLab = lazy(() =>
+  import('./components/CodingLab').then((mod) => ({
+    default: mod.CodingLab,
+  })),
+);
 
 type AppView =
   | 'landing'
@@ -105,9 +137,35 @@ function formatTurnTime(date: Date): string {
 }
 
 export default function App() {
+  const {
+    user,
+    isSigningIn,
+    authError,
+    isSyncingData,
+    profile,
+    sessions: persistedSessions,
+    codingSubmissions: persistedCodingSubmissions,
+    topicMastery: persistedTopicMastery,
+    signInWithGoogle,
+    signOutUser,
+    clearAuthError,
+    persistPracticeSession,
+    persistCodingSubmission,
+    persistLanguagePreference,
+  } = useAuth();
+
   const [currentView, setCurrentView] = useState<AppView>(getViewFromHash);
+  const [routeAnnouncement, setRouteAnnouncement] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [showLoginNotice, setShowLoginNotice] = useState(false);
+  const [guestSessions, setGuestSessions] = useState<
+    PersistedPracticeSession[]
+  >([]);
+  const [guestCodingSubmissions, setGuestCodingSubmissions] = useState<
+    PersistedCodingSubmission[]
+  >([]);
+  const [guestTopicMastery, setGuestTopicMastery] = useState<
+    Record<string, PersistedTopicMastery>
+  >({});
   const [pendingSectionScroll, setPendingSectionScroll] = useState<
     string | null
   >(null);
@@ -174,6 +232,12 @@ export default function App() {
   runsByModeRef.current = runsByMode;
 
   useEffect(() => {
+    if (profile?.preferredLanguage) {
+      setTutorLanguage(profile.preferredLanguage);
+    }
+  }, [profile?.preferredLanguage]);
+
+  useEffect(() => {
     const titleByView: Record<AppView, string> = {
       landing: 'LearnMate — AI Learning Companion',
       dashboard: 'Learning Dashboard · LearnMate',
@@ -182,6 +246,7 @@ export default function App() {
       'coding-lab': 'Binary Search Coding Lab · LearnMate',
     };
     document.title = titleByView[currentView];
+    setRouteAnnouncement(`Navigated to ${titleByView[currentView]}`);
   }, [currentView]);
 
   const getScrollBehavior = useCallback((): ScrollBehavior => {
@@ -548,6 +613,89 @@ export default function App() {
             solution: response.solution,
           };
 
+          if (authoritativeCompleted && authoritativeAssessment) {
+            const checkpointsMet = authoritativeAssessment.understood.length;
+            const checkpointsTotal = Math.max(
+              1,
+              authoritativeAssessment.understood.length +
+                authoritativeAssessment.needsImprovement.length,
+            );
+            const detectedIds = (
+              authoritativeAssessment.detectedMisconceptions ?? []
+            ).map((m) => m.id);
+            const correctedIds = (
+              authoritativeAssessment.correctedMisconceptions ?? []
+            ).map((m) => m.id);
+            const sessionPayload = {
+              sessionId: activeRunId,
+              subjectId: 'algorithms',
+              topicId: 'binary-search',
+              mode: targetMode,
+              language: targetLanguage,
+              runNumber: prev.runNumber,
+              turnsUsed: authoritativeTurn,
+              hintsUsed: nextHintsUsed,
+              clarificationUsed: nextClarificationUsed,
+              showSolutionUsed: nextShowSolutionUsed,
+              assessmentLevel: authoritativeAssessment.level,
+              checkpointsMet,
+              checkpointsTotal,
+              detectedMisconceptionIds: detectedIds,
+              correctedMisconceptionIds: correctedIds,
+            };
+
+            if (user) {
+              void persistPracticeSession(sessionPayload);
+            } else {
+              const todayIso = formatIsoDate();
+              setGuestSessions((existing) => [
+                {
+                  ...sessionPayload,
+                  userId: 'guest',
+                  status: 'completed',
+                  createdAtIso: new Date().toISOString(),
+                },
+                ...existing,
+              ]);
+              setGuestTopicMastery((existingMap) => {
+                const prevMastery = existingMap['binary-search'];
+                const unresolved = new Set(
+                  prevMastery?.activeMisconceptions ?? [],
+                );
+                detectedIds.forEach((id) => unresolved.add(id));
+                correctedIds.forEach((id) => unresolved.delete(id));
+                const { masteryScore, masteryLevel } = computeMasteryScore({
+                  previousScore: prevMastery?.masteryScore ?? 0,
+                  assessmentLevel: authoritativeAssessment.level,
+                  checkpointsMet,
+                  checkpointsTotal,
+                  codingPassed: prevMastery?.codingPassed ?? false,
+                });
+                const { reviewIntervalDays, nextReviewAt } =
+                  computeNextSpacedRepetition(
+                    authoritativeAssessment.level,
+                    prevMastery?.reviewIntervalDays ?? 1,
+                    todayIso,
+                  );
+                return {
+                  ...existingMap,
+                  'binary-search': {
+                    topicId: 'binary-search',
+                    subjectId: 'algorithms',
+                    userId: 'guest',
+                    masteryScore,
+                    masteryLevel,
+                    sessionsCompleted: (prevMastery?.sessionsCompleted ?? 0) + 1,
+                    codingPassed: prevMastery?.codingPassed ?? false,
+                    activeMisconceptions: Array.from(unresolved).slice(0, 10),
+                    nextReviewAt,
+                    reviewIntervalDays,
+                  },
+                };
+              });
+            }
+          }
+
           return {
             ...prevRuns,
             [targetMode]: {
@@ -593,7 +741,7 @@ export default function App() {
         setPendingAction(null);
       }
     },
-    [],
+    [persistPracticeSession, user],
   );
 
   const handleRetryLastAction = useCallback(() => {
@@ -726,6 +874,59 @@ export default function App() {
           latestReview: response.review,
           completed: prev.completed || response.execution.allPassed,
         }));
+
+        const codingRecord = {
+          topicId: 'binary-search',
+          subjectId: 'algorithms',
+          language: codingLanguage,
+          mode: codingMode,
+          code: activeCodingCode,
+          passedCount: response.execution.passedCount,
+          totalCount: response.execution.totalCount,
+          allPassed: response.execution.allPassed,
+          infiniteLoopDetected: response.execution.infiniteLoopDetected,
+          hasAiReview: true,
+          reviewSummary: response.review.nextStep.slice(0, 500),
+        };
+        if (user) {
+          void persistCodingSubmission(codingRecord);
+        } else {
+          const todayIso = formatIsoDate();
+          setGuestCodingSubmissions((existing) => [
+            {
+              ...codingRecord,
+              submissionId: `guest_code_${Date.now()}`,
+              userId: 'guest',
+              createdAtIso: new Date().toISOString(),
+            },
+            ...existing,
+          ]);
+          setGuestTopicMastery((existingMap) => {
+            const prevMastery = existingMap['binary-search'];
+            const nextCodingPassed = Boolean(
+              prevMastery?.codingPassed || codingRecord.allPassed,
+            );
+            const { masteryScore, masteryLevel } = computeMasteryScore({
+              previousScore: prevMastery?.masteryScore ?? 0,
+              codingPassed: nextCodingPassed,
+            });
+            return {
+              ...existingMap,
+              'binary-search': {
+                topicId: 'binary-search',
+                subjectId: 'algorithms',
+                userId: 'guest',
+                masteryScore,
+                masteryLevel,
+                sessionsCompleted: prevMastery?.sessionsCompleted ?? 0,
+                codingPassed: nextCodingPassed,
+                activeMisconceptions: prevMastery?.activeMisconceptions ?? [],
+                nextReviewAt: prevMastery?.nextReviewAt ?? todayIso,
+                reviewIntervalDays: prevMastery?.reviewIntervalDays ?? 1,
+              },
+            };
+          });
+        }
       } catch (error) {
         // Still execute tests safely even if AI review encounters rate-limit/network issue
         try {
@@ -765,6 +966,117 @@ export default function App() {
       codingMode,
       isCodingExecuting,
       isCodingReviewing,
+      persistCodingSubmission,
+      user,
+    ],
+  );
+
+  const handleSelectTutorLanguage = useCallback(
+    (nextLang: TutorLanguage) => {
+      setTutorLanguage(nextLang);
+      if (user) {
+        void persistLanguagePreference(nextLang);
+      }
+    },
+    [persistLanguagePreference, user],
+  );
+
+  const handleCompleteConceptCheck = useCallback(
+    (result: {
+      topic: CurriculumTopic;
+      correctCount: number;
+      totalCount: number;
+      assessmentLevel: AssessmentLevel;
+      missedMisconceptionTags: string[];
+    }) => {
+      const sessionId = `check_${result.topic.id}_${Date.now()}`;
+      const payload = {
+        sessionId,
+        subjectId: result.topic.subjectId,
+        topicId: result.topic.id,
+        mode: 'explain_reasoning' as PracticeModeId,
+        language: tutorLanguage,
+        runNumber: 1,
+        turnsUsed: 1,
+        hintsUsed: 0,
+        clarificationUsed: false,
+        showSolutionUsed: false,
+        assessmentLevel: result.assessmentLevel,
+        checkpointsMet: result.correctCount,
+        checkpointsTotal: result.totalCount,
+        detectedMisconceptionIds: result.missedMisconceptionTags,
+        correctedMisconceptionIds: [],
+      };
+
+      if (user) {
+        void persistPracticeSession(payload);
+      } else {
+        const todayIso = formatIsoDate();
+        setGuestSessions((existing) => [
+          {
+            ...payload,
+            userId: 'guest',
+            status: 'completed',
+            createdAtIso: new Date().toISOString(),
+          },
+          ...existing,
+        ]);
+        setGuestTopicMastery((existingMap) => {
+          const prevMastery = existingMap[result.topic.id];
+          const { masteryScore, masteryLevel } = computeMasteryScore({
+            previousScore: prevMastery?.masteryScore ?? 0,
+            assessmentLevel: result.assessmentLevel,
+            checkpointsMet: result.correctCount,
+            checkpointsTotal: result.totalCount,
+            codingPassed: prevMastery?.codingPassed ?? false,
+          });
+          const { reviewIntervalDays, nextReviewAt } =
+            computeNextSpacedRepetition(
+              result.assessmentLevel,
+              prevMastery?.reviewIntervalDays ?? 1,
+              todayIso,
+            );
+          return {
+            ...existingMap,
+            [result.topic.id]: {
+              topicId: result.topic.id,
+              subjectId: result.topic.subjectId,
+              userId: 'guest',
+              masteryScore,
+              masteryLevel,
+              sessionsCompleted: (prevMastery?.sessionsCompleted ?? 0) + 1,
+              codingPassed: prevMastery?.codingPassed ?? false,
+              activeMisconceptions: result.missedMisconceptionTags.slice(0, 10),
+              nextReviewAt,
+              reviewIntervalDays,
+            },
+          };
+        });
+      }
+    },
+    [persistPracticeSession, tutorLanguage, user],
+  );
+
+  const activeSessions = user ? persistedSessions : guestSessions;
+  const activeCodingSubmissions = user
+    ? persistedCodingSubmissions
+    : guestCodingSubmissions;
+  const activeTopicMastery = user ? persistedTopicMastery : guestTopicMastery;
+
+  const learnerAnalytics = useMemo(
+    () =>
+      buildLearnerAnalyticsSummary({
+        profile: user ? profile : null,
+        sessions: activeSessions,
+        codingSubmissions: activeCodingSubmissions,
+        topicMastery: activeTopicMastery,
+      }),
+    [
+      activeCodingSubmissions,
+      activeSessions,
+      activeTopicMastery,
+      profile,
+      user,
     ],
   );
 
@@ -774,11 +1086,16 @@ export default function App() {
     if (officialChallengeRun.runCompleted && officialChallengeRun.assessment) {
       return `Completed · ${officialChallengeRun.assessment.level}`;
     }
+    const persistedBinary = activeTopicMastery['binary-search'];
+    if (persistedBinary && persistedBinary.masteryLevel !== 'Not Started') {
+      return `${persistedBinary.masteryLevel} · ${persistedBinary.masteryScore}%`;
+    }
     if (officialChallengeRun.turnNumber > 0) {
       return 'In Progress';
     }
     return 'Not Started';
   }, [
+    activeTopicMastery,
     officialChallengeRun.assessment,
     officialChallengeRun.runCompleted,
     officialChallengeRun.turnNumber,
@@ -806,6 +1123,21 @@ export default function App() {
     });
   }, [searchQuery]);
 
+  const userDisplayName =
+    profile?.displayName ?? user?.displayName ?? user?.email ?? null;
+
+  const workspaceFallback = (
+    <div
+      role="status"
+      aria-live="polite"
+      className="mx-auto max-w-[1080px] px-5 py-16 sm:px-8"
+    >
+      <p className="font-mono text-[13px] text-[#6B7280]">
+        Loading learning workspace...
+      </p>
+    </div>
+  );
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="flex min-h-screen flex-col bg-[#FFFFFF] text-[#111827]">
@@ -816,159 +1148,176 @@ export default function App() {
           Skip to main content
         </a>
 
+        <div className="sr-only" role="status" aria-live="polite">
+          {routeAnnouncement}
+        </div>
+
         <Navbar
           currentView={currentView}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSearchSubmit={handleSearchSubmit}
-          showLoginNotice={showLoginNotice}
-          onToggleLoginNotice={() => setShowLoginNotice((prev) => !prev)}
-          onDismissLoginNotice={() => setShowLoginNotice(false)}
+          userDisplayName={userDisplayName}
+          isSigningIn={isSigningIn}
+          authError={authError}
+          onSignIn={() => void signInWithGoogle()}
+          onSignOut={() => void signOutUser()}
+          onDismissAuthError={clearAuthError}
           onNavigateSection={handleNavigateSection}
         />
 
         <main id="main-content" className="flex-1">
-          <AnimatePresence
-            mode="wait"
-            onExitComplete={handleViewExitComplete}
-          >
-            {currentView === 'landing' && (
-              <motion.div
-                key="landing-view"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <HeroSection
-                  onStartLearning={openDashboard}
-                  onExploreHowItWorks={() =>
-                    handleNavigateSection('how-it-works')
-                  }
-                />
+          <Suspense fallback={workspaceFallback}>
+            <AnimatePresence
+              mode="wait"
+              onExitComplete={handleViewExitComplete}
+            >
+              {currentView === 'landing' && (
+                <motion.div
+                  key="landing-view"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT }}
+                >
+                  <HeroSection
+                    onStartLearning={openDashboard}
+                    onExploreHowItWorks={() =>
+                      handleNavigateSection('how-it-works')
+                    }
+                  />
 
-                <LearningSpace
-                  modules={filteredModules}
-                  searchQuery={searchQuery}
-                  onClearSearch={() => setSearchQuery('')}
-                  onSelectModule={openDashboard}
-                  highlightModule={false}
-                />
+                  <LearningSpace
+                    modules={filteredModules}
+                    searchQuery={searchQuery}
+                    onClearSearch={() => setSearchQuery('')}
+                    onSelectModule={openDashboard}
+                    highlightModule={false}
+                  />
 
-                <HowItWorks />
-              </motion.div>
-            )}
+                  <HowItWorks />
+                </motion.div>
+              )}
 
-            {currentView === 'dashboard' && (
-              <motion.div
-                key="dashboard-view"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <LearningDashboard
-                  onBackToHome={() => returnToHome('top')}
-                  onOpenVisualizer={() => openVisualizer(false, null)}
-                  onOpenPractice={openPractice}
-                  onOpenCodingLab={openCodingLab}
-                  searchQuery={searchQuery}
-                  onClearSearch={() => setSearchQuery('')}
-                  learningStatus={dashboardLearningStatus}
-                />
-              </motion.div>
-            )}
+              {currentView === 'dashboard' && (
+                <motion.div
+                  key="dashboard-view"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT }}
+                >
+                  <LearningDashboard
+                    onBackToHome={() => returnToHome('top')}
+                    onOpenVisualizer={() => openVisualizer(false, null)}
+                    onOpenPractice={openPractice}
+                    onOpenCodingLab={openCodingLab}
+                    searchQuery={searchQuery}
+                    onClearSearch={() => setSearchQuery('')}
+                    learningStatus={dashboardLearningStatus}
+                    isSignedIn={Boolean(user)}
+                    isSyncingData={isSyncingData}
+                    analytics={learnerAnalytics}
+                    sessions={activeSessions}
+                    codingSubmissions={activeCodingSubmissions}
+                    topicMastery={activeTopicMastery}
+                    onSignIn={() => void signInWithGoogle()}
+                    onCompleteConceptCheck={handleCompleteConceptCheck}
+                  />
+                </motion.div>
+              )}
 
-            {currentView === 'visualizer' && (
-              <motion.div
-                key="visualizer-view"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <BinarySearchVisualizer
-                  onBackToDashboard={openDashboard}
-                  onOpenPractice={openPractice}
-                  openedFromPractice={visualizerOpenedFromPractice}
-                  onOpenCodingLab={openCodingLab}
-                  openedFromCodingLab={visualizerOpenedFromCodingLab}
-                  codeTraceComparison={codeTraceComparison}
-                  onClearCodeTraceComparison={() =>
-                    setCodeTraceComparison(null)
-                  }
-                  tutorVisualFocus={tutorVisualFocus}
-                  onClearTutorVisualFocus={() => setTutorVisualFocus(null)}
-                />
-              </motion.div>
-            )}
+              {currentView === 'visualizer' && (
+                <motion.div
+                  key="visualizer-view"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT }}
+                >
+                  <BinarySearchVisualizer
+                    onBackToDashboard={openDashboard}
+                    onOpenPractice={openPractice}
+                    openedFromPractice={visualizerOpenedFromPractice}
+                    onOpenCodingLab={openCodingLab}
+                    openedFromCodingLab={visualizerOpenedFromCodingLab}
+                    codeTraceComparison={codeTraceComparison}
+                    onClearCodeTraceComparison={() =>
+                      setCodeTraceComparison(null)
+                    }
+                    tutorVisualFocus={tutorVisualFocus}
+                    onClearTutorVisualFocus={() => setTutorVisualFocus(null)}
+                  />
+                </motion.div>
+              )}
 
-            {currentView === 'practice' && (
-              <motion.div
-                key="practice-view"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <PracticeWorkspace
-                  runState={practiceRun}
-                  activeMode={activePracticeMode}
-                  language={tutorLanguage}
-                  pendingAction={pendingAction}
-                  onSelectMode={handleSelectPracticeMode}
-                  onSelectLanguage={setTutorLanguage}
-                  onDraftChange={handlePracticeDraftChange}
-                  onSubmitAttempt={() => executeTutorTurn('submit')}
-                  onRequestSolution={() => executeTutorTurn('show_solution')}
-                  onRetryLastAction={handleRetryLastAction}
-                  onStartNewRun={handlePracticeStartNewRun}
-                  onDismissError={handleDismissPracticeError}
-                  onBackToDashboard={openDashboard}
-                  onOpenVisualizer={() => openVisualizer(true, null)}
-                  onOpenVisualizerWithFocus={(focus) =>
-                    openVisualizer(true, focus)
-                  }
-                />
-              </motion.div>
-            )}
+              {currentView === 'practice' && (
+                <motion.div
+                  key="practice-view"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT }}
+                >
+                  <PracticeWorkspace
+                    runState={practiceRun}
+                    activeMode={activePracticeMode}
+                    language={tutorLanguage}
+                    pendingAction={pendingAction}
+                    onSelectMode={handleSelectPracticeMode}
+                    onSelectLanguage={handleSelectTutorLanguage}
+                    onDraftChange={handlePracticeDraftChange}
+                    onSubmitAttempt={() => executeTutorTurn('submit')}
+                    onRequestSolution={() => executeTutorTurn('show_solution')}
+                    onRetryLastAction={handleRetryLastAction}
+                    onStartNewRun={handlePracticeStartNewRun}
+                    onDismissError={handleDismissPracticeError}
+                    onBackToDashboard={openDashboard}
+                    onOpenVisualizer={() => openVisualizer(true, null)}
+                    onOpenVisualizerWithFocus={(focus) =>
+                      openVisualizer(true, focus)
+                    }
+                  />
+                </motion.div>
+              )}
 
-            {currentView === 'coding-lab' && (
-              <motion.div
-                key="coding-lab-view"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16, ease: EASE_OUT }}
-              >
-                <CodingLab
-                  language={codingLanguage}
-                  mode={codingMode}
-                  code={activeCodingCode}
-                  execution={codingExecution}
-                  review={codingReview}
-                  progress={codingProgress}
-                  isExecuting={isCodingExecuting}
-                  isReviewing={isCodingReviewing}
-                  errorMessage={codingError}
-                  onSelectLanguage={handleCodingLanguageChange}
-                  onSelectMode={handleCodingModeChange}
-                  onCodeChange={handleCodingCodeChange}
-                  onRunCode={handleRunCodingCode}
-                  onSubmitSolution={() => handleCodingReviewRequest(false)}
-                  onRequestReview={(reveal) =>
-                    handleCodingReviewRequest(Boolean(reveal))
-                  }
-                  onResetCode={handleResetCodingCode}
-                  onDismissError={() => setCodingError(null)}
-                  onBackToDashboard={openDashboard}
-                  onOpenVisualizerCompare={(comparison) =>
-                    openVisualizer(false, null, true, comparison)
-                  }
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>
+              {currentView === 'coding-lab' && (
+                <motion.div
+                  key="coding-lab-view"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT }}
+                >
+                  <CodingLab
+                    language={codingLanguage}
+                    mode={codingMode}
+                    code={activeCodingCode}
+                    execution={codingExecution}
+                    review={codingReview}
+                    progress={codingProgress}
+                    isExecuting={isCodingExecuting}
+                    isReviewing={isCodingReviewing}
+                    errorMessage={codingError}
+                    onSelectLanguage={handleCodingLanguageChange}
+                    onSelectMode={handleCodingModeChange}
+                    onCodeChange={handleCodingCodeChange}
+                    onRunCode={handleRunCodingCode}
+                    onSubmitSolution={() => handleCodingReviewRequest(false)}
+                    onRequestReview={(reveal) =>
+                      handleCodingReviewRequest(Boolean(reveal))
+                    }
+                    onResetCode={handleResetCodingCode}
+                    onDismissError={() => setCodingError(null)}
+                    onBackToDashboard={openDashboard}
+                    onOpenVisualizerCompare={(comparison) =>
+                      openVisualizer(false, null, true, comparison)
+                    }
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </Suspense>
         </main>
 
         <Footer onNavigateSection={handleNavigateSection} />

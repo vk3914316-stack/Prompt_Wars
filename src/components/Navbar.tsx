@@ -8,9 +8,12 @@ interface NavbarProps {
   searchQuery: string;
   onSearchChange: (value: string) => void;
   onSearchSubmit: () => void;
-  showLoginNotice: boolean;
-  onToggleLoginNotice: () => void;
-  onDismissLoginNotice: () => void;
+  userDisplayName: string | null;
+  isSigningIn: boolean;
+  authError: string | null;
+  onSignIn: () => void;
+  onSignOut: () => void;
+  onDismissAuthError: () => void;
   onNavigateSection: (sectionId: string) => void;
 }
 
@@ -21,9 +24,12 @@ export function Navbar({
   searchQuery,
   onSearchChange,
   onSearchSubmit,
-  showLoginNotice,
-  onToggleLoginNotice,
-  onDismissLoginNotice,
+  userDisplayName,
+  isSigningIn,
+  authError,
+  onSignIn,
+  onSignOut,
+  onDismissAuthError,
   onNavigateSection,
 }: NavbarProps) {
   const [isScrolled, setIsScrolled] = useState(false);
@@ -51,15 +57,15 @@ export function Navbar({
         if (isMobileMenuOpen) {
           setIsMobileMenuOpen(false);
         }
-        if (showLoginNotice) {
-          onDismissLoginNotice();
+        if (authError) {
+          onDismissAuthError();
         }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isSearchOpen, isMobileMenuOpen, showLoginNotice, onDismissLoginNotice]);
+  }, [isSearchOpen, isMobileMenuOpen, authError, onDismissAuthError]);
 
   useEffect(() => {
     if (isSearchOpen) {
@@ -223,18 +229,32 @@ export function Navbar({
               </AnimatePresence>
             </div>
 
-            <button
-              type="button"
-              onClick={onToggleLoginNotice}
-              aria-expanded={showLoginNotice}
-              className={`inline-flex min-h-[40px] shrink-0 items-center whitespace-nowrap text-[14px] transition-colors duration-150 cursor-pointer ${
-                showLoginNotice
-                  ? 'font-semibold text-[#465685] underline decoration-[#465685] decoration-[1.5px] underline-offset-[6px]'
-                  : 'font-medium text-[#4B5563] hover:text-[#111827]'
-              }`}
-            >
-              Log In
-            </button>
+            {userDisplayName ? (
+              <div className="flex items-center gap-3 shrink-0">
+                <span
+                  title={userDisplayName}
+                  className="max-w-[120px] truncate text-[13.5px] font-medium text-[#111827]"
+                >
+                  {userDisplayName.split(' ')[0]}
+                </span>
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="inline-flex min-h-[40px] shrink-0 items-center whitespace-nowrap text-[13.5px] font-medium text-[#4B5563] transition-colors duration-150 hover:text-[#111827] cursor-pointer"
+                >
+                  Sign Out
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={isSigningIn}
+                onClick={onSignIn}
+                className="inline-flex min-h-[40px] shrink-0 items-center whitespace-nowrap rounded-lg border border-[#D1D5DB] bg-[#FFFFFF] px-3.5 py-1.5 text-[13.5px] font-medium text-[#111827] transition-colors duration-150 hover:border-[#465685] hover:text-[#465685] disabled:opacity-55 cursor-pointer"
+              >
+                {isSigningIn ? 'Signing in...' : 'Sign In'}
+              </button>
+            )}
           </nav>
 
           {/* Mobile Controls */}
@@ -377,45 +397,61 @@ export function Navbar({
                 >
                   How It Works
                 </a>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsMobileMenuOpen(false);
-                    onToggleLoginNotice();
-                  }}
-                  aria-expanded={showLoginNotice}
-                  className="flex min-h-[46px] items-center text-left text-[15px] font-medium text-[#4B5563] cursor-pointer"
-                >
-                  Log In
-                </button>
+                {userDisplayName ? (
+                  <div className="flex min-h-[46px] items-center justify-between gap-3">
+                    <span className="truncate text-[14px] font-medium text-[#111827]">
+                      Signed in as {userDisplayName}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        onSignOut();
+                      }}
+                      className="shrink-0 text-[14px] font-medium text-[#465685] cursor-pointer"
+                    >
+                      Sign Out
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isSigningIn}
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      onSignIn();
+                    }}
+                    className="flex min-h-[46px] items-center text-left text-[15px] font-medium text-[#465685] disabled:opacity-55 cursor-pointer"
+                  >
+                    {isSigningIn ? 'Signing in...' : 'Sign In with Google'}
+                  </button>
+                )}
               </div>
             </motion.nav>
           )}
         </AnimatePresence>
       </header>
 
-      {/* Quiet Inline Availability Notice for Log In */}
+      {/* Quiet Inline Auth Feedback Banner */}
       <AnimatePresence>
-        {showLoginNotice && (
+        {authError && (
           <motion.div
             initial={{ opacity: 0, y: -6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
             transition={{ duration: 0.2, ease: EASE_OUT }}
-            role="status"
-            aria-live="polite"
+            role="alert"
+            aria-live="assertive"
             className="border-b border-[#E5E7EB] bg-[#F8F9FB]"
           >
             <div className="mx-auto flex max-w-[1080px] items-center justify-between gap-4 px-5 py-2.5 sm:px-8">
               <p className="text-[13px] leading-[1.5] text-[#4B5563]">
-                Learner accounts and sign-in are planned for a later release.
-                You can explore and practice Binary Search freely without
-                signing in.
+                {authError}
               </p>
               <button
                 type="button"
-                onClick={onDismissLoginNotice}
-                aria-label="Dismiss sign-in notice"
+                onClick={onDismissAuthError}
+                aria-label="Dismiss sign-in message"
                 className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[#6B7280] transition-colors duration-150 hover:bg-[#ECEEF2] hover:text-[#111827] cursor-pointer"
               >
                 <X className="h-4 w-4" aria-hidden="true" />

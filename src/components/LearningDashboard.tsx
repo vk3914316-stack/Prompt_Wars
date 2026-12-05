@@ -8,6 +8,16 @@ import {
   JourneyStage,
 } from '../data/learningContent';
 import { SortedArrayDiagram } from './SortedArrayDiagram';
+import { CurriculumExplorer } from './CurriculumExplorer';
+import { LearnerAnalyticsPanel } from './LearnerAnalyticsPanel';
+import type { CurriculumTopic } from '../data/curriculumCatalog';
+import type { LearnerAnalyticsSummary } from '../services/learningAnalytics';
+import type {
+  PersistedCodingSubmission,
+  PersistedPracticeSession,
+  PersistedTopicMastery,
+} from '../services/learnerPersistence';
+import type { AssessmentLevel } from '../types/practice';
 
 interface LearningDashboardProps {
   onBackToHome: () => void;
@@ -17,6 +27,20 @@ interface LearningDashboardProps {
   searchQuery: string;
   onClearSearch: () => void;
   learningStatus?: string;
+  isSignedIn?: boolean;
+  isSyncingData?: boolean;
+  analytics?: LearnerAnalyticsSummary;
+  sessions?: readonly PersistedPracticeSession[];
+  codingSubmissions?: readonly PersistedCodingSubmission[];
+  topicMastery?: Record<string, PersistedTopicMastery>;
+  onSignIn?: () => void;
+  onCompleteConceptCheck?: (result: {
+    topic: CurriculumTopic;
+    correctCount: number;
+    totalCount: number;
+    assessmentLevel: AssessmentLevel;
+    missedMisconceptionTags: string[];
+  }) => void;
 }
 
 const EASE_OUT: [number, number, number, number] = [0.16, 1, 0.3, 1];
@@ -29,9 +53,26 @@ export function LearningDashboard({
   searchQuery,
   onClearSearch,
   learningStatus = DASHBOARD_BINARY_SEARCH_MODULE.status,
+  isSignedIn = false,
+  isSyncingData = false,
+  analytics,
+  sessions = [],
+  codingSubmissions = [],
+  topicMastery = {},
+  onSignIn,
+  onCompleteConceptCheck,
 }: LearningDashboardProps) {
   const [selectedStageId, setSelectedStageId] =
     useState<JourneyStage['id']>('understand');
+  const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
+
+  const handleSelectTopicAndScroll = (topicId: string) => {
+    setSelectedTopicId(topicId);
+    const el = document.getElementById('curriculum-engine');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const trimmedQuery = searchQuery.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
@@ -507,6 +548,36 @@ export function LearningDashboard({
           </div>
         </div>
       </section>
+
+      {/* E. Multi-Subject Curriculum Engine */}
+      {onCompleteConceptCheck && (
+        <CurriculumExplorer
+          searchQuery={searchQuery}
+          topicMastery={topicMastery}
+          selectedTopicId={selectedTopicId}
+          onSelectTopicId={setSelectedTopicId}
+          onOpenVisualizer={onOpenVisualizer}
+          onOpenPractice={onOpenPractice}
+          onOpenCodingLab={onOpenCodingLab}
+          onCompleteConceptCheck={onCompleteConceptCheck}
+        />
+      )}
+
+      {/* F. Personalized Learning Analytics & Spaced Repetition */}
+      {analytics && (
+        <LearnerAnalyticsPanel
+          isSignedIn={isSignedIn}
+          isSyncingData={isSyncingData}
+          analytics={analytics}
+          sessions={sessions}
+          codingSubmissions={codingSubmissions}
+          onSignIn={onSignIn ?? (() => {})}
+          onOpenVisualizer={onOpenVisualizer}
+          onOpenPractice={onOpenPractice}
+          onOpenCodingLab={onOpenCodingLab}
+          onSelectTopic={handleSelectTopicAndScroll}
+        />
+      )}
     </div>
   );
 }

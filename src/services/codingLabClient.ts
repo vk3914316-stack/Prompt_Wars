@@ -37,6 +37,64 @@ async function parseErrorResponse(
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function validateExecutionResponse(
+  raw: unknown,
+): CodingExecutionResponse {
+  if (
+    !isRecord(raw) ||
+    (raw.language !== 'java' && raw.language !== 'python') ||
+    typeof raw.allPassed !== 'boolean' ||
+    typeof raw.passedCount !== 'number' ||
+    typeof raw.totalCount !== 'number' ||
+    !Array.isArray(raw.visibleResults) ||
+    !Array.isArray(raw.traceForOfficialProblem) ||
+    typeof raw.timedOut !== 'boolean' ||
+    typeof raw.infiniteLoopDetected !== 'boolean'
+  ) {
+    throw new CodingLabClientError(
+      'Received an incomplete execution report from the evaluation server. Please try again.',
+      502,
+      'MALFORMED_EXECUTION_RESPONSE',
+    );
+  }
+  return raw as unknown as CodingExecutionResponse;
+}
+
+export function validateReviewResponse(raw: unknown): CodingReviewResponse {
+  if (!isRecord(raw) || !isRecord(raw.review)) {
+    throw new CodingLabClientError(
+      'Received an incomplete AI Code Review response. Please try again.',
+      502,
+      'MALFORMED_REVIEW_RESPONSE',
+    );
+  }
+  const execution = validateExecutionResponse(raw.execution);
+  const review = raw.review;
+  if (
+    !Array.isArray(review.whatIsCorrect) ||
+    !Array.isArray(review.whatNeedsImprovement) ||
+    typeof review.specificLineOrLogic !== 'string' ||
+    typeof review.conceptualExplanation !== 'string' ||
+    typeof review.nextStep !== 'string' ||
+    typeof review.solutionIncluded !== 'boolean'
+  ) {
+    throw new CodingLabClientError(
+      'AI Code Review payload did not match the expected structure. Please try again.',
+      502,
+      'MALFORMED_REVIEW_RESPONSE',
+    );
+  }
+
+  return {
+    execution,
+    review: review as unknown as CodingReviewResponse['review'],
+  };
+}
+
 export async function executeCodingLabCode(params: {
   language: CodingLanguage;
   mode: CodingLabMode;
@@ -67,7 +125,18 @@ export async function executeCodingLabCode(params: {
     );
   }
 
-  return (await response.json()) as CodingExecutionResponse;
+  let data: unknown;
+  try {
+    data = await response.json();
+  } catch {
+    throw new CodingLabClientError(
+      'Received an unexpected response from the evaluation server.',
+      response.status,
+      'INVALID_SERVER_RESPONSE',
+    );
+  }
+
+  return validateExecutionResponse(data);
 }
 
 export async function requestCodingLabReview(params: {
@@ -105,5 +174,16 @@ export async function requestCodingLabReview(params: {
     );
   }
 
-  return (await response.json()) as CodingReviewResponse;
+  let data: unknown;
+  try {
+    data = await response.json();
+  } catch {
+    throw new CodingLabClientError(
+      'Received an unexpected response from the AI Code Review service.',
+      response.status,
+      'INVALID_SERVER_RESPONSE',
+    );
+  }
+
+  return validateReviewResponse(data);
 }

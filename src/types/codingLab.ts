@@ -48,6 +48,14 @@ export interface CodingExecutionResponse {
   infiniteLoopDetected: boolean;
 }
 
+export interface CodeComplexityAnalysis {
+  estimatedTime: string;
+  estimatedSpace: string;
+  halvingVerified: boolean;
+  maxIterationsObserved: number;
+  summary: string;
+}
+
 export interface CodeReviewFeedback {
   whatIsCorrect: string[];
   whatNeedsImprovement: string[];
@@ -61,6 +69,8 @@ export interface CodeReviewFeedback {
     totalCount: number;
     allPassed: boolean;
   };
+  complexityAnalysis?: CodeComplexityAnalysis;
+  cached?: boolean;
   modelUsed: string;
 }
 

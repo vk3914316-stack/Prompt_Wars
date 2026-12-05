@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import type {
   MisconceptionRecord,
   PracticeModeId,
@@ -25,6 +25,11 @@ import {
   deriveVisualFocus,
   updateRunMisconceptions,
 } from './misconceptions.ts';
+import {
+  AiGatewayError,
+  generateStructuredJsonWithGateway,
+  isGeminiApiKeyConfigured,
+} from './aiGateway.ts';
 
 export type { RunAssessment } from './assessmentEngine.ts';
 export type {
@@ -226,28 +231,7 @@ function getOrCreateRun(
 }
 
 export function isGeminiConfigured(): boolean {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
-}
-
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new TutorServiceError(
-      'The AI tutor is not configured yet because GEMINI_API_KEY is not set on the server. Add GEMINI_API_KEY in Settings > Secrets to enable live Gemini tutoring.',
-      503,
-      'API_KEY_MISSING',
-    );
-  }
-
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return isGeminiApiKeyConfigured();
 }
 
 const SYSTEM_INSTRUCTION = `You are LearnMate, a patient, encouraging, beginner-friendly programming tutor following the philosophy "Teach, Don't Tell."
@@ -523,106 +507,23 @@ async function withTimeout<T>(
 }
 
 async function callGeminiWithRetry(
-  ai: GoogleGenAI,
   userPrompt: string,
   timeoutMs = DEFAULT_GEMINI_TIMEOUT_MS,
 ): Promise<{ rawText: string; modelUsed: string }> {
-  const modelsToTry = [PRIMARY_MODEL, FALLBACK_MODEL];
-  let lastError: unknown = null;
-
-  for (const model of modelsToTry) {
-    const maxAttempts = 2;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const config: Record<string, unknown> = {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: RESPONSE_SCHEMA,
-        };
-
-        if (model === PRIMARY_MODEL) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
-
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model,
-            contents: userPrompt,
-            config,
-          }),
-          timeoutMs,
-        );
-
-        const rawText = (response.text ?? '').trim();
-        if (!rawText) {
-          throw new TutorServiceError(
-            'The AI tutor returned an empty response. Please try submitting again.',
-            502,
-            'EMPTY_MODEL_RESPONSE',
-          );
-        }
-
-        return { rawText, modelUsed: model };
-      } catch (error) {
-        lastError = error;
-
-        if (
-          error instanceof TutorServiceError &&
-          error.code === 'REQUEST_TIMEOUT'
-        ) {
-          throw error;
-        }
-
-        const status = extractHttpStatus(error);
-        const msg = extractSafeErrorMessage(error);
-
-        // Model unavailable / 404 -> try next valid free model immediately
-        if (
-          status === 404 ||
-          msg.includes('not found') ||
-          msg.includes('NOT_FOUND')
-        ) {
-          break;
-        }
-
-        // Auth / key errors -> fail fast with actionable guidance
-        if (
-          status === 401 ||
-          status === 403 ||
-          msg.includes('API_KEY_INVALID') ||
-          msg.includes('PERMISSION_DENIED')
-        ) {
-          throw new TutorServiceError(
-            'The Gemini API key was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.',
-            502,
-            'API_KEY_INVALID',
-          );
-        }
-
-        // Transient rate limit / service busy -> brief backoff before retry
-        const isTransient =
-          status === 429 ||
-          status === 500 ||
-          status === 502 ||
-          status === 503 ||
-          status === 504;
-
-        if (isTransient && attempt < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
-          continue;
-        }
-
-        if (isTransient || msg.includes('RESOURCE_EXHAUSTED')) {
-          // Try fallback free model if primary is busy, rate-limited, or temporarily failing
-          break;
-        }
-
-        throw mapUnknownGeminiError(error);
-      }
+  try {
+    const result = await generateStructuredJsonWithGateway({
+      systemInstruction: SYSTEM_INSTRUCTION,
+      userPrompt,
+      responseSchema: RESPONSE_SCHEMA,
+      timeoutMs,
+    });
+    return { rawText: result.rawText, modelUsed: result.modelUsed };
+  } catch (error) {
+    if (error instanceof AiGatewayError) {
+      throw new TutorServiceError(error.message, error.statusCode, error.code);
     }
+    throw mapUnknownGeminiError(error);
   }
-
-  throw mapUnknownGeminiError(lastError);
 }
 
 function extractHttpStatus(error: unknown): number | undefined {
@@ -1480,8 +1381,7 @@ export async function processTutorTurn(
       rawText = result.rawText;
       modelUsed = result.modelUsed;
     } else {
-      const ai = createGeminiClient();
-      const result = await callGeminiWithRetry(ai, prompt, timeoutMs);
+      const result = await callGeminiWithRetry(prompt, timeoutMs);
       rawText = result.rawText;
       modelUsed = result.modelUsed;
     }

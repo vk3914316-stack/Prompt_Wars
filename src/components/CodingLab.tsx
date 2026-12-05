@@ -815,6 +815,38 @@ export function CodingLab({
                     </p>
                   </div>
 
+                  {/* 5. Deterministic Complexity Analysis */}
+                  {review.complexityAnalysis && (
+                    <div className="border-t border-[#ECEEF2] pt-3">
+                      <h3 className="text-[12px] font-semibold text-[#111827]">
+                        Complexity Analysis
+                      </h3>
+                      <dl className="mt-2 grid grid-cols-3 gap-2 font-mono text-[11.5px] tabular-nums">
+                        <div className="rounded-md bg-[#F8F9FB] px-2.5 py-2">
+                          <dt className="text-[#6B7280]">Time</dt>
+                          <dd className="mt-0.5 font-medium text-[#111827]">
+                            {review.complexityAnalysis.estimatedTime}
+                          </dd>
+                        </div>
+                        <div className="rounded-md bg-[#F8F9FB] px-2.5 py-2">
+                          <dt className="text-[#6B7280]">Space</dt>
+                          <dd className="mt-0.5 font-medium text-[#111827]">
+                            {review.complexityAnalysis.estimatedSpace}
+                          </dd>
+                        </div>
+                        <div className="rounded-md bg-[#F8F9FB] px-2.5 py-2">
+                          <dt className="text-[#6B7280]">Peak Steps</dt>
+                          <dd className="mt-0.5 font-medium text-[#111827]">
+                            {review.complexityAnalysis.maxIterationsObserved}
+                          </dd>
+                        </div>
+                      </dl>
+                      <p className="mt-2 text-[12.5px] text-[#4B5563]">
+                        {review.complexityAnalysis.summary}
+                      </p>
+                    </div>
+                  )}
+
                   {/* Worked solution only if explicitly requested */}
                   {review.solutionIncluded && review.solutionCode ? (
                     <div className="border-t border-[#ECEEF2] pt-3">

@@ -56,6 +56,7 @@ import { LearningSpace } from './components/LearningSpace';
 import { HowItWorks } from './components/HowItWorks';
 import { LearningDashboard } from './components/LearningDashboard';
 import { Footer } from './components/Footer';
+import { AuthModal } from './components/AuthModal';
 
 const BinarySearchVisualizer = lazy(() =>
   import('./components/BinarySearchVisualizer').then((mod) => ({
@@ -139,21 +140,35 @@ function formatTurnTime(date: Date): string {
 export default function App() {
   const {
     user,
+    supabaseUser,
+    isAuthenticated,
+    authProvider,
+    supabaseAuthConfigured,
+    supabaseAccessToken,
     isSigningIn,
     authError,
+    authInfoMessage,
+    persistenceError,
+    saveConfirmation,
     isSyncingData,
     profile,
     sessions: persistedSessions,
     codingSubmissions: persistedCodingSubmissions,
     topicMastery: persistedTopicMastery,
     signInWithGoogle,
+    signInWithEmail,
+    signUpWithEmail,
     signOutUser,
     clearAuthError,
+    clearPersistenceError,
+    reportServerPersistence,
+    submitServerConceptCheck,
     persistPracticeSession,
     persistCodingSubmission,
     persistLanguagePreference,
   } = useAuth();
 
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [currentView, setCurrentView] = useState<AppView>(getViewFromHash);
   const [routeAnnouncement, setRouteAnnouncement] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -500,7 +515,17 @@ export default function App() {
           language: targetLanguage,
           action,
           learnerMessage: action === 'submit' ? submittedDraft : undefined,
+          accessToken: supabaseAccessToken,
         });
+
+        if (response.persistence) {
+          reportServerPersistence(
+            response.persistence,
+            response.runCompleted
+              ? 'Practice run and assessment saved'
+              : 'Practice turn saved',
+          );
+        }
 
         const nowLabel = formatTurnTime(new Date());
 
@@ -644,9 +669,9 @@ export default function App() {
               correctedMisconceptionIds: correctedIds,
             };
 
-            if (user) {
+            if (authProvider === 'firebase') {
               void persistPracticeSession(sessionPayload);
-            } else {
+            } else if (!isAuthenticated) {
               const todayIso = formatIsoDate();
               setGuestSessions((existing) => [
                 {
@@ -741,7 +766,13 @@ export default function App() {
         setPendingAction(null);
       }
     },
-    [persistPracticeSession, user],
+    [
+      authProvider,
+      isAuthenticated,
+      persistPracticeSession,
+      reportServerPersistence,
+      supabaseAccessToken,
+    ],
   );
 
   const handleRetryLastAction = useCallback(() => {
@@ -820,6 +851,7 @@ export default function App() {
         mode: codingMode,
         action: 'run',
         code: activeCodingCode,
+        accessToken: supabaseAccessToken,
       });
       setCodingExecution(result);
       setCodingProgress((prev) => ({
@@ -846,6 +878,7 @@ export default function App() {
     codingMode,
     isCodingExecuting,
     isCodingReviewing,
+    supabaseAccessToken,
   ]);
 
   const handleCodingReviewRequest = useCallback(
@@ -859,7 +892,14 @@ export default function App() {
           mode: codingMode,
           code: activeCodingCode,
           revealSolution,
+          accessToken: supabaseAccessToken,
         });
+        if (response.persistence) {
+          reportServerPersistence(
+            response.persistence,
+            'Coding submission and review saved',
+          );
+        }
         setCodingExecution(response.execution);
         setCodingReview(response.review);
         setCodingProgress((prev) => ({
@@ -888,9 +928,9 @@ export default function App() {
           hasAiReview: true,
           reviewSummary: response.review.nextStep.slice(0, 500),
         };
-        if (user) {
+        if (authProvider === 'firebase') {
           void persistCodingSubmission(codingRecord);
-        } else {
+        } else if (!isAuthenticated) {
           const todayIso = formatIsoDate();
           setGuestCodingSubmissions((existing) => [
             {
@@ -935,7 +975,14 @@ export default function App() {
             mode: codingMode,
             action: 'submit',
             code: activeCodingCode,
+            accessToken: supabaseAccessToken,
           });
+          if (fallbackExec.persistence) {
+            reportServerPersistence(
+              fallbackExec.persistence,
+              'Coding submission saved',
+            );
+          }
           setCodingExecution(fallbackExec);
           setCodingProgress((prev) => ({
             ...prev,
@@ -962,28 +1009,32 @@ export default function App() {
     },
     [
       activeCodingCode,
+      authProvider,
       codingLanguage,
       codingMode,
+      isAuthenticated,
       isCodingExecuting,
       isCodingReviewing,
       persistCodingSubmission,
-      user,
+      reportServerPersistence,
+      supabaseAccessToken,
     ],
   );
 
   const handleSelectTutorLanguage = useCallback(
     (nextLang: TutorLanguage) => {
       setTutorLanguage(nextLang);
-      if (user) {
+      if (isAuthenticated) {
         void persistLanguagePreference(nextLang);
       }
     },
-    [persistLanguagePreference, user],
+    [isAuthenticated, persistLanguagePreference],
   );
 
   const handleCompleteConceptCheck = useCallback(
     (result: {
       topic: CurriculumTopic;
+      answers: Record<string, number>;
       correctCount: number;
       totalCount: number;
       assessmentLevel: AssessmentLevel;
@@ -1008,7 +1059,12 @@ export default function App() {
         correctedMisconceptionIds: [],
       };
 
-      if (user) {
+      if (authProvider === 'supabase') {
+        void submitServerConceptCheck({
+          topicId: result.topic.id,
+          answers: result.answers,
+        });
+      } else if (authProvider === 'firebase') {
         void persistPracticeSession(payload);
       } else {
         const todayIso = formatIsoDate();
@@ -1054,19 +1110,26 @@ export default function App() {
         });
       }
     },
-    [persistPracticeSession, tutorLanguage, user],
+    [
+      authProvider,
+      persistPracticeSession,
+      submitServerConceptCheck,
+      tutorLanguage,
+    ],
   );
 
-  const activeSessions = user ? persistedSessions : guestSessions;
-  const activeCodingSubmissions = user
+  const activeSessions = isAuthenticated ? persistedSessions : guestSessions;
+  const activeCodingSubmissions = isAuthenticated
     ? persistedCodingSubmissions
     : guestCodingSubmissions;
-  const activeTopicMastery = user ? persistedTopicMastery : guestTopicMastery;
+  const activeTopicMastery = isAuthenticated
+    ? persistedTopicMastery
+    : guestTopicMastery;
 
   const learnerAnalytics = useMemo(
     () =>
       buildLearnerAnalyticsSummary({
-        profile: user ? profile : null,
+        profile: isAuthenticated ? profile : null,
         sessions: activeSessions,
         codingSubmissions: activeCodingSubmissions,
         topicMastery: activeTopicMastery,
@@ -1075,8 +1138,8 @@ export default function App() {
       activeCodingSubmissions,
       activeSessions,
       activeTopicMastery,
+      isAuthenticated,
       profile,
-      user,
     ],
   );
 
@@ -1124,7 +1187,12 @@ export default function App() {
   }, [searchQuery]);
 
   const userDisplayName =
-    profile?.displayName ?? user?.displayName ?? user?.email ?? null;
+    profile?.displayName ??
+    supabaseUser?.displayName ??
+    user?.displayName ??
+    supabaseUser?.email ??
+    user?.email ??
+    null;
 
   const workspaceFallback = (
     <div
@@ -1159,11 +1227,54 @@ export default function App() {
           onSearchSubmit={handleSearchSubmit}
           userDisplayName={userDisplayName}
           isSigningIn={isSigningIn}
-          authError={authError}
-          onSignIn={() => void signInWithGoogle()}
+          authError={isAuthModalOpen ? null : authError}
+          onSignIn={() => {
+            clearAuthError();
+            setIsAuthModalOpen(true);
+          }}
           onSignOut={() => void signOutUser()}
           onDismissAuthError={clearAuthError}
           onNavigateSection={handleNavigateSection}
+        />
+
+        {(persistenceError || saveConfirmation) && (
+          <div
+            role={persistenceError ? 'alert' : 'status'}
+            aria-live={persistenceError ? 'assertive' : 'polite'}
+            className={`border-b ${
+              persistenceError
+                ? 'border-rose-200 bg-rose-50/80 text-rose-900'
+                : 'border-[#E5E7EB] bg-[#F8F9FB] text-[#374151]'
+            }`}
+          >
+            <div className="mx-auto flex max-w-[1080px] items-center justify-between gap-4 px-5 py-2 sm:px-8">
+              <p className="text-[12.5px] leading-[1.45]">
+                {persistenceError ?? saveConfirmation}
+              </p>
+              {persistenceError && (
+                <button
+                  type="button"
+                  onClick={clearPersistenceError}
+                  className="shrink-0 text-[12px] font-medium text-rose-800 hover:underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <AuthModal
+          isOpen={isAuthModalOpen}
+          supabaseAuthConfigured={supabaseAuthConfigured}
+          isSigningIn={isSigningIn}
+          authError={authError}
+          infoMessage={authInfoMessage}
+          onClose={() => setIsAuthModalOpen(false)}
+          onSignInEmail={signInWithEmail}
+          onSignUpEmail={signUpWithEmail}
+          onSignInGoogle={signInWithGoogle}
+          onClearError={clearAuthError}
         />
 
         <main id="main-content" className="flex-1">
@@ -1215,13 +1326,16 @@ export default function App() {
                     searchQuery={searchQuery}
                     onClearSearch={() => setSearchQuery('')}
                     learningStatus={dashboardLearningStatus}
-                    isSignedIn={Boolean(user)}
+                    isSignedIn={isAuthenticated}
                     isSyncingData={isSyncingData}
                     analytics={learnerAnalytics}
                     sessions={activeSessions}
                     codingSubmissions={activeCodingSubmissions}
                     topicMastery={activeTopicMastery}
-                    onSignIn={() => void signInWithGoogle()}
+                    onSignIn={() => {
+                      clearAuthError();
+                      setIsAuthModalOpen(true);
+                    }}
                     onCompleteConceptCheck={handleCompleteConceptCheck}
                   />
                 </motion.div>

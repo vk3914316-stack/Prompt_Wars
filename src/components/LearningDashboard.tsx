@@ -36,6 +36,7 @@ interface LearningDashboardProps {
   onSignIn?: () => void;
   onCompleteConceptCheck?: (result: {
     topic: CurriculumTopic;
+    answers: Record<string, number>;
     correctCount: number;
     totalCount: number;
     assessmentLevel: AssessmentLevel;

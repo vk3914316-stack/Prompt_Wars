@@ -15,6 +15,7 @@ import { Navbar } from '../src/components/Navbar.tsx';
 import { CurriculumExplorer } from '../src/components/CurriculumExplorer.tsx';
 import { LearnerAnalyticsPanel } from '../src/components/LearnerAnalyticsPanel.tsx';
 import { ErrorBoundary } from '../src/components/ErrorBoundary.tsx';
+import { AuthModal } from '../src/components/AuthModal.tsx';
 
 const noop = () => {};
 
@@ -288,5 +289,30 @@ describe('Frontend Component & WCAG 2.2 AA Accessibility Rendering', () => {
     );
     assert.equal(firestoreState.hasError, true);
     assert.match(firestoreState.message, /account permission check/i);
+  });
+
+  it('renders AuthModal with accessible dialog semantics, email/password tabs, Google fallback, and Guest Mode CTA', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AuthModal, {
+        isOpen: true,
+        supabaseAuthConfigured: false,
+        isSigningIn: false,
+        authError: null,
+        infoMessage: null,
+        onClose: noop,
+        onSignInEmail: async () => false,
+        onSignUpEmail: async () => ({ ok: false }),
+        onSignInGoogle: async () => {},
+        onClearError: noop,
+      }),
+    );
+
+    assert.match(html, /role="dialog"/);
+    assert.match(html, /aria-modal="true"/);
+    assert.match(html, /role="tablist"/);
+    assert.match(html, />Sign In</);
+    assert.match(html, />Create Account</);
+    assert.match(html, /Continue with Google/);
+    assert.match(html, /Continue in Guest Mode/);
   });
 });

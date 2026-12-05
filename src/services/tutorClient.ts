@@ -23,19 +23,28 @@ export interface SendTutorRequestParams {
   language?: TutorLanguage;
   action: 'submit' | 'show_solution';
   learnerMessage?: string;
+  accessToken?: string | null;
 }
 
 export async function requestTutorTurn(
   params: SendTutorRequestParams,
-): Promise<TutorApiResponse> {
+): Promise<TutorApiResponse & { persistence?: { saved: boolean; runUuid?: string; error?: string } }> {
+  const { accessToken, ...payload } = params;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'LearnMate',
+  };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+
   let response: Response;
   try {
     response = await fetch('/api/tutor', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(params),
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(payload),
     });
   } catch {
     throw new TutorClientError(

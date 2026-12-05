@@ -100,15 +100,28 @@ export async function executeCodingLabCode(params: {
   mode: CodingLabMode;
   action: 'run' | 'submit';
   code: string;
-}): Promise<CodingExecutionResponse> {
+  accessToken?: string | null;
+}): Promise<
+  CodingExecutionResponse & {
+    persistence?: { saved: boolean; submissionId?: string; error?: string };
+  }
+> {
+  const { accessToken, ...payload } = params;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'LearnMate',
+  };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+
   let response: Response;
   try {
     response = await fetch('/api/coding-lab/execute', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(params),
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(payload),
     });
   } catch {
     throw new CodingLabClientError(
@@ -136,7 +149,12 @@ export async function executeCodingLabCode(params: {
     );
   }
 
-  return validateExecutionResponse(data);
+  const validated = validateExecutionResponse(data);
+  const persistence =
+    isRecord(data) && isRecord(data.persistence)
+      ? (data.persistence as { saved: boolean; submissionId?: string; error?: string })
+      : undefined;
+  return persistence ? { ...validated, persistence } : validated;
 }
 
 export async function requestCodingLabReview(params: {
@@ -144,14 +162,26 @@ export async function requestCodingLabReview(params: {
   mode: CodingLabMode;
   code: string;
   revealSolution?: boolean;
-}): Promise<CodingReviewResponse> {
+  accessToken?: string | null;
+}): Promise<
+  CodingReviewResponse & {
+    persistence?: { saved: boolean; submissionId?: string; error?: string };
+  }
+> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'LearnMate',
+  };
+  if (params.accessToken) {
+    headers.Authorization = `Bearer ${params.accessToken}`;
+  }
+
   let response: Response;
   try {
     response = await fetch('/api/coding-lab/review', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      credentials: 'include',
+      headers,
       body: JSON.stringify({
         language: params.language,
         mode: params.mode,
@@ -185,5 +215,10 @@ export async function requestCodingLabReview(params: {
     );
   }
 
-  return validateReviewResponse(data);
+  const validated = validateReviewResponse(data);
+  const persistence =
+    isRecord(data) && isRecord(data.persistence)
+      ? (data.persistence as { saved: boolean; submissionId?: string; error?: string })
+      : undefined;
+  return persistence ? { ...validated, persistence } : validated;
 }

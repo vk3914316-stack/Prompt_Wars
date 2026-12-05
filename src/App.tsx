@@ -1,0 +1,978 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { LEARNING_MODULES } from './data/learningContent';
+import {
+  AssessmentLevel,
+  PracticeModeId,
+  PracticeRunState,
+  RunAssessment,
+  TutorConversationEntry,
+  TutorLanguage,
+  TutorVisualFocus,
+  createFreshPracticeRunState,
+} from './types/practice';
+import { TutorClientError, requestTutorTurn } from './services/tutorClient';
+import {
+  CodingLabClientError,
+  executeCodingLabCode,
+  requestCodingLabReview,
+} from './services/codingLabClient';
+import type {
+  CodeReviewFeedback,
+  CodeTraceVisualizerComparison,
+  CodingExecutionResponse,
+  CodingLabMode,
+  CodingLabSessionProgress,
+  CodingLanguage,
+} from './types/codingLab';
+import { getStarterCode } from './data/codingLabContent';
+import { Navbar } from './components/Navbar';
+import { HeroSection } from './components/HeroSection';
+import { LearningSpace } from './components/LearningSpace';
+import { HowItWorks } from './components/HowItWorks';
+import { LearningDashboard } from './components/LearningDashboard';
+import { BinarySearchVisualizer } from './components/BinarySearchVisualizer';
+import { PracticeWorkspace } from './components/PracticeWorkspace';
+import { CodingLab } from './components/CodingLab';
+import { Footer } from './components/Footer';
+
+type AppView =
+  | 'landing'
+  | 'dashboard'
+  | 'visualizer'
+  | 'practice'
+  | 'coding-lab';
+
+const EASE_OUT: [number, number, number, number] = [0.16, 1, 0.3, 1];
+
+function createInitialRunsByMode(): Record<PracticeModeId, PracticeRunState> {
+  return {
+    full_trace: createFreshPracticeRunState(1, 'full_trace'),
+    predict_next: createFreshPracticeRunState(1, 'predict_next'),
+    find_mistake: createFreshPracticeRunState(1, 'find_mistake'),
+    explain_reasoning: createFreshPracticeRunState(1, 'explain_reasoning'),
+    missing_target: createFreshPracticeRunState(1, 'missing_target'),
+  };
+}
+
+function getViewFromHash(): AppView {
+  if (typeof window === 'undefined') {
+    return 'landing';
+  }
+  if (window.location.hash === '#coding-lab') {
+    return 'coding-lab';
+  }
+  if (window.location.hash === '#practice') {
+    return 'practice';
+  }
+  if (window.location.hash === '#visualizer') {
+    return 'visualizer';
+  }
+  if (window.location.hash === '#dashboard') {
+    return 'dashboard';
+  }
+  return 'landing';
+}
+
+function getCodingLabDraftKey(
+  language: CodingLanguage,
+  mode: CodingLabMode,
+): string {
+  return `${language}:${mode}`;
+}
+
+function createInitialCodingLabCodeMap(): Record<string, string> {
+  return {
+    'java:guided': getStarterCode('java', 'guided'),
+    'java:independent': getStarterCode('java', 'independent'),
+    'java:debug': getStarterCode('java', 'debug'),
+    'python:guided': getStarterCode('python', 'guided'),
+    'python:independent': getStarterCode('python', 'independent'),
+    'python:debug': getStarterCode('python', 'debug'),
+  };
+}
+
+function formatTurnTime(date: Date): string {
+  return date.toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export default function App() {
+  const [currentView, setCurrentView] = useState<AppView>(getViewFromHash);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showLoginNotice, setShowLoginNotice] = useState(false);
+  const [pendingSectionScroll, setPendingSectionScroll] = useState<
+    string | null
+  >(null);
+  const [visualizerOpenedFromPractice, setVisualizerOpenedFromPractice] =
+    useState(false);
+  const [visualizerOpenedFromCodingLab, setVisualizerOpenedFromCodingLab] =
+    useState(false);
+  const [tutorVisualFocus, setTutorVisualFocus] =
+    useState<TutorVisualFocus | null>(null);
+  const [codeTraceComparison, setCodeTraceComparison] =
+    useState<CodeTraceVisualizerComparison | null>(null);
+  const [activePracticeMode, setActivePracticeMode] =
+    useState<PracticeModeId>('full_trace');
+  const [tutorLanguage, setTutorLanguage] = useState<TutorLanguage>('en');
+  const [runsByMode, setRunsByMode] = useState<
+    Record<PracticeModeId, PracticeRunState>
+  >(createInitialRunsByMode);
+  const [pendingAction, setPendingAction] = useState<
+    'submit' | 'show_solution' | null
+  >(null);
+  const [lastFailedAction, setLastFailedAction] = useState<
+    'submit' | 'show_solution' | null
+  >(null);
+
+  // Isolated Coding Lab session state (never alters Practice Workspace turns/hints/assessment)
+  const [codingLanguage, setCodingLanguage] = useState<CodingLanguage>('java');
+  const [codingMode, setCodingMode] = useState<CodingLabMode>('guided');
+  const [codingCodeByKey, setCodingCodeByKey] = useState<Record<string, string>>(
+    createInitialCodingLabCodeMap,
+  );
+  const [codingExecution, setCodingExecution] =
+    useState<CodingExecutionResponse | null>(null);
+  const [codingReview, setCodingReview] = useState<CodeReviewFeedback | null>(
+    null,
+  );
+  const [isCodingExecuting, setIsCodingExecuting] = useState(false);
+  const [isCodingReviewing, setIsCodingReviewing] = useState(false);
+  const [codingError, setCodingError] = useState<string | null>(null);
+  const [codingProgress, setCodingProgress] =
+    useState<CodingLabSessionProgress>({
+      language: 'java',
+      mode: 'guided',
+      attempts: 0,
+      passedTestCases: 0,
+      failedTestCases: 0,
+      totalTestCases: 0,
+      latestReview: null,
+      completed: false,
+    });
+
+  const practiceRun = runsByMode[activePracticeMode];
+  const activeCodingKey = getCodingLabDraftKey(codingLanguage, codingMode);
+  const activeCodingCode =
+    codingCodeByKey[activeCodingKey] ??
+    getStarterCode(codingLanguage, codingMode);
+
+  // Guard against accidental duplicate submissions across fast clicks
+  const inFlightRequestRef = useRef(false);
+  const activeModeRef = useRef(activePracticeMode);
+  activeModeRef.current = activePracticeMode;
+  const languageRef = useRef(tutorLanguage);
+  languageRef.current = tutorLanguage;
+  const runsByModeRef = useRef(runsByMode);
+  runsByModeRef.current = runsByMode;
+
+  useEffect(() => {
+    const titleByView: Record<AppView, string> = {
+      landing: 'LearnMate — AI Learning Companion',
+      dashboard: 'Learning Dashboard · LearnMate',
+      visualizer: 'Binary Search Visualizer · LearnMate',
+      practice: 'Practice Workspace · LearnMate',
+      'coding-lab': 'Binary Search Coding Lab · LearnMate',
+    };
+    document.title = titleByView[currentView];
+  }, [currentView]);
+
+  const getScrollBehavior = useCallback((): ScrollBehavior => {
+    const prefersReducedMotion = window.matchMedia(
+      '(prefers-reduced-motion: reduce)',
+    ).matches;
+    return prefersReducedMotion ? 'auto' : 'smooth';
+  }, []);
+
+  const scrollToElement = useCallback(
+    (sectionId: string, instant = false) => {
+      const behavior: ScrollBehavior = instant ? 'auto' : getScrollBehavior();
+
+      if (sectionId === 'top') {
+        window.scrollTo({ top: 0, behavior });
+        return;
+      }
+
+      const element = document.getElementById(sectionId);
+      if (element) {
+        element.scrollIntoView({ behavior, block: 'start' });
+      }
+    },
+    [getScrollBehavior],
+  );
+
+  // Sync browser Back/Forward navigation across #dashboard, #visualizer, and #practice
+  useEffect(() => {
+    const handlePopState = () => {
+      setCurrentView(getViewFromHash());
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const handleViewExitComplete = useCallback(() => {
+    if (!pendingSectionScroll) {
+      return;
+    }
+
+    const targetId = pendingSectionScroll;
+    setPendingSectionScroll(null);
+    window.requestAnimationFrame(() => {
+      scrollToElement(targetId, targetId === 'top');
+    });
+  }, [pendingSectionScroll, scrollToElement]);
+
+  const openDashboard = useCallback(() => {
+    if (searchQuery) {
+      setSearchQuery('');
+    }
+    setVisualizerOpenedFromPractice(false);
+    setVisualizerOpenedFromCodingLab(false);
+    setPendingSectionScroll('top');
+    setCurrentView('dashboard');
+
+    if (window.location.hash !== '#dashboard') {
+      window.history.pushState({ view: 'dashboard' }, '', '#dashboard');
+    }
+  }, [searchQuery]);
+
+  const openVisualizer = useCallback(
+    (
+      fromPractice = false,
+      focus: TutorVisualFocus | null = null,
+      fromCodingLab = false,
+      comparison: CodeTraceVisualizerComparison | null = null,
+    ) => {
+      if (searchQuery) {
+        setSearchQuery('');
+      }
+      setVisualizerOpenedFromPractice(fromPractice);
+      setVisualizerOpenedFromCodingLab(fromCodingLab);
+      setTutorVisualFocus(focus);
+      setCodeTraceComparison(comparison);
+      setPendingSectionScroll('top');
+      setCurrentView('visualizer');
+
+      if (window.location.hash !== '#visualizer') {
+        window.history.pushState({ view: 'visualizer' }, '', '#visualizer');
+      }
+    },
+    [searchQuery],
+  );
+
+  const openPractice = useCallback(() => {
+    if (searchQuery) {
+      setSearchQuery('');
+    }
+    setVisualizerOpenedFromPractice(false);
+    setVisualizerOpenedFromCodingLab(false);
+    setPendingSectionScroll('top');
+    setCurrentView('practice');
+
+    if (window.location.hash !== '#practice') {
+      window.history.pushState({ view: 'practice' }, '', '#practice');
+    }
+  }, [searchQuery]);
+
+  const openCodingLab = useCallback(() => {
+    if (searchQuery) {
+      setSearchQuery('');
+    }
+    setVisualizerOpenedFromPractice(false);
+    setVisualizerOpenedFromCodingLab(false);
+    setPendingSectionScroll('top');
+    setCurrentView('coding-lab');
+
+    if (window.location.hash !== '#coding-lab') {
+      window.history.pushState({ view: 'coding-lab' }, '', '#coding-lab');
+    }
+  }, [searchQuery]);
+
+  const returnToHome = useCallback(
+    (targetSection: string = 'top') => {
+      if (
+        window.location.hash === '#dashboard' ||
+        window.location.hash === '#visualizer' ||
+        window.location.hash === '#practice' ||
+        window.location.hash === '#coding-lab'
+      ) {
+        window.history.pushState(
+          { view: 'landing' },
+          '',
+          window.location.pathname + window.location.search,
+        );
+      }
+
+      if (currentView !== 'landing') {
+        setPendingSectionScroll(targetSection);
+        setCurrentView('landing');
+        return;
+      }
+
+      scrollToElement(targetSection);
+    },
+    [currentView, scrollToElement],
+  );
+
+  const handleNavigateSection = useCallback(
+    (sectionId: string) => {
+      if (sectionId === 'top') {
+        returnToHome('top');
+        return;
+      }
+
+      if (sectionId === 'coding-lab') {
+        openCodingLab();
+        return;
+      }
+
+      if (sectionId === 'learning-space') {
+        if (currentView === 'dashboard') {
+          scrollToElement('dashboard-module');
+          return;
+        }
+        if (
+          currentView === 'visualizer' ||
+          currentView === 'practice' ||
+          currentView === 'coding-lab'
+        ) {
+          openDashboard();
+          return;
+        }
+      }
+
+      if (currentView !== 'landing') {
+        returnToHome(sectionId);
+        return;
+      }
+
+      scrollToElement(sectionId);
+    },
+    [currentView, openCodingLab, openDashboard, returnToHome, scrollToElement],
+  );
+
+  const handleSearchSubmit = useCallback(() => {
+    if (
+      currentView === 'visualizer' ||
+      currentView === 'practice' ||
+      currentView === 'coding-lab'
+    ) {
+      openDashboard();
+      return;
+    }
+    if (currentView === 'dashboard') {
+      scrollToElement('dashboard-module');
+      return;
+    }
+    scrollToElement('learning-space');
+  }, [currentView, openDashboard, scrollToElement]);
+
+  const handleSelectPracticeMode = useCallback((mode: PracticeModeId) => {
+    if (inFlightRequestRef.current) {
+      return;
+    }
+    setLastFailedAction(null);
+    setActivePracticeMode(mode);
+  }, []);
+
+  // AI Tutoring Engine handlers (server-side Gemini route + authoritative local limits)
+  const handlePracticeDraftChange = useCallback((value: string) => {
+    const mode = activeModeRef.current;
+    setRunsByMode((prev) => ({
+      ...prev,
+      [mode]: {
+        ...prev[mode],
+        draftText: value,
+      },
+    }));
+  }, []);
+
+  const executeTutorTurn = useCallback(
+    async (action: 'submit' | 'show_solution') => {
+      const targetMode = activeModeRef.current;
+      const targetLanguage = languageRef.current;
+      const snapshot = runsByModeRef.current[targetMode];
+
+      if (
+        inFlightRequestRef.current ||
+        snapshot.isSubmitting ||
+        snapshot.runCompleted ||
+        snapshot.turnNumber >= snapshot.maxTurns
+      ) {
+        return;
+      }
+
+      inFlightRequestRef.current = true;
+      setPendingAction(action);
+      setLastFailedAction(null);
+      const submittedDraft = snapshot.draftText;
+      const activeRunId = snapshot.runId;
+      const activeRunNumber = snapshot.runNumber;
+
+      setRunsByMode((prev) => ({
+        ...prev,
+        [targetMode]: {
+          ...prev[targetMode],
+          isSubmitting: true,
+          errorMessage: null,
+        },
+      }));
+
+      try {
+        const response = await requestTutorTurn({
+          runId: activeRunId,
+          runNumber: activeRunNumber,
+          mode: targetMode,
+          language: targetLanguage,
+          action,
+          learnerMessage: action === 'submit' ? submittedDraft : undefined,
+        });
+
+        const nowLabel = formatTurnTime(new Date());
+
+        setRunsByMode((prevRuns) => {
+          const prev = prevRuns[targetMode];
+          // Ignore stale response if learner started a new run mid-request
+          if (prev.runId !== activeRunId) {
+            return prevRuns;
+          }
+
+          // Maintain authoritative local controls independently from AI output
+          const authoritativeTurn = Math.min(prev.turnNumber + 1, prev.maxTurns);
+          const isHintResponse =
+            response.hintLevel > 0 || response.status === 'hint';
+
+          const nextClarificationUsed =
+            prev.clarificationUsed ||
+            (authoritativeTurn === 1 &&
+              response.status === 'clarification' &&
+              !isHintResponse);
+
+          const nextHintsUsed = isHintResponse
+            ? Math.min(
+                Math.max(prev.hintsUsed + 1, response.hintLevel),
+                prev.maxHints,
+              )
+            : prev.hintsUsed;
+
+          const nextShowSolutionUsed =
+            prev.showSolutionUsed ||
+            action === 'show_solution' ||
+            response.status === 'solution' ||
+            Boolean(response.showSolutionUsed);
+
+          const authoritativeCompleted =
+            authoritativeTurn >= prev.maxTurns ||
+            action === 'show_solution' ||
+            response.status === 'correct' ||
+            response.status === 'solution' ||
+            response.runCompleted;
+
+          const nextDetectedMisconceptions =
+            response.detectedMisconceptions ?? prev.detectedMisconceptions;
+          const nextCorrectedMisconceptions =
+            response.correctedMisconceptions ?? prev.correctedMisconceptions;
+
+          let authoritativeAssessment: RunAssessment | null = null;
+          if (authoritativeCompleted && response.assessment) {
+            let enforcedLevel: AssessmentLevel;
+            if (nextShowSolutionUsed || response.status !== 'correct') {
+              enforcedLevel = 'Getting Started';
+            } else if (nextHintsUsed === 0) {
+              enforcedLevel = 'Demonstrated Understanding';
+            } else {
+              enforcedLevel = 'Developing';
+            }
+
+            authoritativeAssessment = {
+              ...response.assessment,
+              runNumber: prev.runNumber,
+              mode: targetMode,
+              level: enforcedLevel,
+              detectedMisconceptions:
+                response.assessment.detectedMisconceptions ??
+                nextDetectedMisconceptions,
+              correctedMisconceptions:
+                response.assessment.correctedMisconceptions ??
+                nextCorrectedMisconceptions,
+              evidenceSummary: {
+                turnsUsed: authoritativeTurn,
+                hintsUsed: nextHintsUsed,
+                clarificationUsed: nextClarificationUsed,
+                showSolutionUsed: nextShowSolutionUsed,
+              },
+            };
+          }
+
+          const isEmptySubmission =
+            action === 'submit' && submittedDraft.trim().length === 0;
+
+          const learnerEntry: TutorConversationEntry = {
+            id: `${activeRunId}-learner-${authoritativeTurn}`,
+            role: 'learner',
+            turnNumber: authoritativeTurn,
+            content:
+              action === 'show_solution'
+                ? 'Requested the worked solution.'
+                : isEmptySubmission
+                  ? '(Submitted an empty response)'
+                  : submittedDraft.trim(),
+            timestamp: nowLabel,
+            isEmptySubmission,
+            isShowSolutionRequest: action === 'show_solution',
+          };
+
+          const tutorEntry: TutorConversationEntry = {
+            id: `${activeRunId}-tutor-${authoritativeTurn}`,
+            role: 'tutor',
+            turnNumber: authoritativeTurn,
+            content: response.message,
+            timestamp: nowLabel,
+            status: response.status,
+            hintLevel:
+              response.hintLevel > 0
+                ? (Math.min(nextHintsUsed, prev.maxHints) as 1 | 2)
+                : 0,
+            missingConcepts: response.missingConcepts,
+            detectedMisconceptions: response.detectedMisconceptions,
+            visualFocus: response.visualFocus,
+            solution: response.solution,
+          };
+
+          return {
+            ...prevRuns,
+            [targetMode]: {
+              ...prev,
+              draftText: action === 'submit' ? '' : prev.draftText,
+              turnNumber: authoritativeTurn,
+              hintsUsed: nextHintsUsed,
+              clarificationUsed: nextClarificationUsed,
+              showSolutionUsed: nextShowSolutionUsed,
+              runCompleted: authoritativeCompleted,
+              conversation: [...prev.conversation, learnerEntry, tutorEntry],
+              assessment: authoritativeAssessment,
+              detectedMisconceptions: nextDetectedMisconceptions,
+              correctedMisconceptions: nextCorrectedMisconceptions,
+              isSubmitting: false,
+              errorMessage: null,
+            },
+          };
+        });
+      } catch (error) {
+        const message =
+          error instanceof TutorClientError
+            ? error.message
+            : 'The AI tutor could not respond right now. Please try again.';
+
+        setLastFailedAction(action);
+        setRunsByMode((prevRuns) => {
+          const prev = prevRuns[targetMode];
+          if (prev.runId !== activeRunId) {
+            return prevRuns;
+          }
+          return {
+            ...prevRuns,
+            [targetMode]: {
+              ...prev,
+              isSubmitting: false,
+              errorMessage: message,
+            },
+          };
+        });
+      } finally {
+        inFlightRequestRef.current = false;
+        setPendingAction(null);
+      }
+    },
+    [],
+  );
+
+  const handleRetryLastAction = useCallback(() => {
+    const actionToRetry = lastFailedAction ?? 'submit';
+    void executeTutorTurn(actionToRetry);
+  }, [executeTutorTurn, lastFailedAction]);
+
+  const handlePracticeStartNewRun = useCallback(() => {
+    if (inFlightRequestRef.current) {
+      return;
+    }
+    const mode = activeModeRef.current;
+    setLastFailedAction(null);
+    setTutorVisualFocus(null);
+    setRunsByMode((prev) => ({
+      ...prev,
+      [mode]: createFreshPracticeRunState(prev[mode].runNumber + 1, mode),
+    }));
+  }, []);
+
+  const handleDismissPracticeError = useCallback(() => {
+    const mode = activeModeRef.current;
+    setLastFailedAction(null);
+    setRunsByMode((prev) => ({
+      ...prev,
+      [mode]: {
+        ...prev[mode],
+        errorMessage: null,
+      },
+    }));
+  }, []);
+
+  // Coding Lab handlers (isolated from Official Challenge & Practice runs)
+  const handleCodingLanguageChange = useCallback((nextLang: CodingLanguage) => {
+    setCodingLanguage(nextLang);
+    setCodingExecution(null);
+    setCodingReview(null);
+    setCodingError(null);
+    setCodingProgress((prev) => ({ ...prev, language: nextLang }));
+  }, []);
+
+  const handleCodingModeChange = useCallback((nextMode: CodingLabMode) => {
+    setCodingMode(nextMode);
+    setCodingExecution(null);
+    setCodingReview(null);
+    setCodingError(null);
+    setCodingProgress((prev) => ({ ...prev, mode: nextMode }));
+  }, []);
+
+  const handleCodingCodeChange = useCallback(
+    (nextCode: string) => {
+      const key = getCodingLabDraftKey(codingLanguage, codingMode);
+      setCodingCodeByKey((prev) => ({ ...prev, [key]: nextCode }));
+    },
+    [codingLanguage, codingMode],
+  );
+
+  const handleResetCodingCode = useCallback(() => {
+    const key = getCodingLabDraftKey(codingLanguage, codingMode);
+    setCodingCodeByKey((prev) => ({
+      ...prev,
+      [key]: getStarterCode(codingLanguage, codingMode),
+    }));
+    setCodingExecution(null);
+    setCodingReview(null);
+    setCodingError(null);
+  }, [codingLanguage, codingMode]);
+
+  const handleRunCodingCode = useCallback(async () => {
+    if (isCodingExecuting || isCodingReviewing) return;
+    setIsCodingExecuting(true);
+    setCodingError(null);
+    try {
+      const result = await executeCodingLabCode({
+        language: codingLanguage,
+        mode: codingMode,
+        action: 'run',
+        code: activeCodingCode,
+      });
+      setCodingExecution(result);
+      setCodingProgress((prev) => ({
+        ...prev,
+        language: codingLanguage,
+        mode: codingMode,
+        attempts: prev.attempts + 1,
+        passedTestCases: result.passedCount,
+        failedTestCases: result.totalCount - result.passedCount,
+        totalTestCases: result.totalCount,
+      }));
+    } catch (error) {
+      setCodingError(
+        error instanceof CodingLabClientError
+          ? error.message
+          : 'Unable to run your code right now. Please try again.',
+      );
+    } finally {
+      setIsCodingExecuting(false);
+    }
+  }, [
+    activeCodingCode,
+    codingLanguage,
+    codingMode,
+    isCodingExecuting,
+    isCodingReviewing,
+  ]);
+
+  const handleCodingReviewRequest = useCallback(
+    async (revealSolution = false) => {
+      if (isCodingExecuting || isCodingReviewing) return;
+      setIsCodingReviewing(true);
+      setCodingError(null);
+      try {
+        const response = await requestCodingLabReview({
+          language: codingLanguage,
+          mode: codingMode,
+          code: activeCodingCode,
+          revealSolution,
+        });
+        setCodingExecution(response.execution);
+        setCodingReview(response.review);
+        setCodingProgress((prev) => ({
+          ...prev,
+          language: codingLanguage,
+          mode: codingMode,
+          attempts: prev.attempts + 1,
+          passedTestCases: response.execution.passedCount,
+          failedTestCases:
+            response.execution.totalCount - response.execution.passedCount,
+          totalTestCases: response.execution.totalCount,
+          latestReview: response.review,
+          completed: prev.completed || response.execution.allPassed,
+        }));
+      } catch (error) {
+        // Still execute tests safely even if AI review encounters rate-limit/network issue
+        try {
+          const fallbackExec = await executeCodingLabCode({
+            language: codingLanguage,
+            mode: codingMode,
+            action: 'submit',
+            code: activeCodingCode,
+          });
+          setCodingExecution(fallbackExec);
+          setCodingProgress((prev) => ({
+            ...prev,
+            language: codingLanguage,
+            mode: codingMode,
+            attempts: prev.attempts + 1,
+            passedTestCases: fallbackExec.passedCount,
+            failedTestCases:
+              fallbackExec.totalCount - fallbackExec.passedCount,
+            totalTestCases: fallbackExec.totalCount,
+            completed: prev.completed || fallbackExec.allPassed,
+          }));
+        } catch {
+          // Ignore secondary failure and display primary message
+        }
+        setCodingError(
+          error instanceof CodingLabClientError
+            ? error.message
+            : 'AI Code Review is unavailable right now. Please try again.',
+        );
+      } finally {
+        setIsCodingReviewing(false);
+      }
+    },
+    [
+      activeCodingCode,
+      codingLanguage,
+      codingMode,
+      isCodingExecuting,
+      isCodingReviewing,
+    ],
+  );
+
+  const officialChallengeRun = runsByMode.full_trace;
+
+  const dashboardLearningStatus = useMemo(() => {
+    if (officialChallengeRun.runCompleted && officialChallengeRun.assessment) {
+      return `Completed · ${officialChallengeRun.assessment.level}`;
+    }
+    if (officialChallengeRun.turnNumber > 0) {
+      return 'In Progress';
+    }
+    return 'Not Started';
+  }, [
+    officialChallengeRun.assessment,
+    officialChallengeRun.runCompleted,
+    officialChallengeRun.turnNumber,
+  ]);
+
+  const filteredModules = useMemo(() => {
+    const normalized = searchQuery.trim().toLowerCase();
+    if (!normalized) {
+      return LEARNING_MODULES;
+    }
+
+    return LEARNING_MODULES.filter((module) => {
+      const searchableText = [
+        module.title,
+        module.description,
+        module.topic,
+        module.level,
+        module.learningMode,
+        ...module.keywords,
+      ]
+        .join(' ')
+        .toLowerCase();
+
+      return searchableText.includes(normalized);
+    });
+  }, [searchQuery]);
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="flex min-h-screen flex-col bg-[#FFFFFF] text-[#111827]">
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-4 focus:z-50 focus:rounded-md focus:bg-[#465685] focus:px-3.5 focus:py-2 focus:text-[13px] focus:font-medium focus:text-white"
+        >
+          Skip to main content
+        </a>
+
+        <Navbar
+          currentView={currentView}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          onSearchSubmit={handleSearchSubmit}
+          showLoginNotice={showLoginNotice}
+          onToggleLoginNotice={() => setShowLoginNotice((prev) => !prev)}
+          onDismissLoginNotice={() => setShowLoginNotice(false)}
+          onNavigateSection={handleNavigateSection}
+        />
+
+        <main id="main-content" className="flex-1">
+          <AnimatePresence
+            mode="wait"
+            onExitComplete={handleViewExitComplete}
+          >
+            {currentView === 'landing' && (
+              <motion.div
+                key="landing-view"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+              >
+                <HeroSection
+                  onStartLearning={openDashboard}
+                  onExploreHowItWorks={() =>
+                    handleNavigateSection('how-it-works')
+                  }
+                />
+
+                <LearningSpace
+                  modules={filteredModules}
+                  searchQuery={searchQuery}
+                  onClearSearch={() => setSearchQuery('')}
+                  onSelectModule={openDashboard}
+                  highlightModule={false}
+                />
+
+                <HowItWorks />
+              </motion.div>
+            )}
+
+            {currentView === 'dashboard' && (
+              <motion.div
+                key="dashboard-view"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+              >
+                <LearningDashboard
+                  onBackToHome={() => returnToHome('top')}
+                  onOpenVisualizer={() => openVisualizer(false, null)}
+                  onOpenPractice={openPractice}
+                  onOpenCodingLab={openCodingLab}
+                  searchQuery={searchQuery}
+                  onClearSearch={() => setSearchQuery('')}
+                  learningStatus={dashboardLearningStatus}
+                />
+              </motion.div>
+            )}
+
+            {currentView === 'visualizer' && (
+              <motion.div
+                key="visualizer-view"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+              >
+                <BinarySearchVisualizer
+                  onBackToDashboard={openDashboard}
+                  onOpenPractice={openPractice}
+                  openedFromPractice={visualizerOpenedFromPractice}
+                  onOpenCodingLab={openCodingLab}
+                  openedFromCodingLab={visualizerOpenedFromCodingLab}
+                  codeTraceComparison={codeTraceComparison}
+                  onClearCodeTraceComparison={() =>
+                    setCodeTraceComparison(null)
+                  }
+                  tutorVisualFocus={tutorVisualFocus}
+                  onClearTutorVisualFocus={() => setTutorVisualFocus(null)}
+                />
+              </motion.div>
+            )}
+
+            {currentView === 'practice' && (
+              <motion.div
+                key="practice-view"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+              >
+                <PracticeWorkspace
+                  runState={practiceRun}
+                  activeMode={activePracticeMode}
+                  language={tutorLanguage}
+                  pendingAction={pendingAction}
+                  onSelectMode={handleSelectPracticeMode}
+                  onSelectLanguage={setTutorLanguage}
+                  onDraftChange={handlePracticeDraftChange}
+                  onSubmitAttempt={() => executeTutorTurn('submit')}
+                  onRequestSolution={() => executeTutorTurn('show_solution')}
+                  onRetryLastAction={handleRetryLastAction}
+                  onStartNewRun={handlePracticeStartNewRun}
+                  onDismissError={handleDismissPracticeError}
+                  onBackToDashboard={openDashboard}
+                  onOpenVisualizer={() => openVisualizer(true, null)}
+                  onOpenVisualizerWithFocus={(focus) =>
+                    openVisualizer(true, focus)
+                  }
+                />
+              </motion.div>
+            )}
+
+            {currentView === 'coding-lab' && (
+              <motion.div
+                key="coding-lab-view"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+              >
+                <CodingLab
+                  language={codingLanguage}
+                  mode={codingMode}
+                  code={activeCodingCode}
+                  execution={codingExecution}
+                  review={codingReview}
+                  progress={codingProgress}
+                  isExecuting={isCodingExecuting}
+                  isReviewing={isCodingReviewing}
+                  errorMessage={codingError}
+                  onSelectLanguage={handleCodingLanguageChange}
+                  onSelectMode={handleCodingModeChange}
+                  onCodeChange={handleCodingCodeChange}
+                  onRunCode={handleRunCodingCode}
+                  onSubmitSolution={() => handleCodingReviewRequest(false)}
+                  onRequestReview={(reveal) =>
+                    handleCodingReviewRequest(Boolean(reveal))
+                  }
+                  onResetCode={handleResetCodingCode}
+                  onDismissError={() => setCodingError(null)}
+                  onBackToDashboard={openDashboard}
+                  onOpenVisualizerCompare={(comparison) =>
+                    openVisualizer(false, null, true, comparison)
+                  }
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </main>
+
+        <Footer onNavigateSection={handleNavigateSection} />
+      </div>
+    </MotionConfig>
+  );
+}

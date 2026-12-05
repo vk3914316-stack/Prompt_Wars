@@ -1,0 +1,6 @@
+{
+  "name": "LearnMate — AI Learning Companion",
+  "description": "An AI-powered learning companion built on the philosophy of Teach, Don't Tell—helping students understand concepts like Binary Search through guided practice.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
